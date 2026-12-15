@@ -12,7 +12,9 @@
 #include <boost/asio/associated_cancellation_slot.hpp>
 #include <boost/asio/associated_executor.hpp>
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/local/stream_protocol.hpp>
 #include <nghttp2/asio_http2_client.h>
+#include <sys/un.h>
 #include <nghttp2/nghttp2.h>
 #include <openssl/err.h>
 
@@ -244,6 +246,16 @@ ChannelImpl::ChannelImpl(boost::asio::any_io_executor executor,
     , opts_(std::move(opts))
 {}
 
+ChannelImpl::ChannelImpl(boost::asio::any_io_executor executor,
+                         UnixSocket                  endpoint,
+                         ChannelOptions              opts)
+    : ioc_(static_cast<boost::asio::io_context&>(executor.context()))
+    , strand_(boost::asio::make_strand(std::move(executor)))
+    , unix_socket_path_(std::move(endpoint.path))
+    , use_unix_socket_(true)
+    , opts_(std::move(opts))
+{}
+
 ChannelImpl::~ChannelImpl() = default;
 
 void ChannelImpl::Connect(std::function<void(Status)> cb) {
@@ -258,9 +270,7 @@ void ChannelImpl::Connect(std::function<void(Status)> cb) {
                 return;
             }
             if (self->state_ == ConnState::kFailed) {
-                cb(Status{
-                    StatusCode::UNAVAILABLE, "channel failed"});
-                return;
+                self->state_ = ConnState::kIdle;
             }
             self->connect_waiters_.push_back(std::move(cb));
             if (self->state_ == ConnState::kConnecting) return;
@@ -272,6 +282,62 @@ void ChannelImpl::Connect(std::function<void(Status)> cb) {
 void ChannelImpl::DoConnect() {
     // Must be called from strand_.
     auto self = shared_from_this();
+
+    auto attach_session_callbacks =
+        [self](const std::shared_ptr<nghttp2::asio_http2::client::session>& sess,
+               std::shared_ptr<boost::asio::ssl::context> ssl_ctx = {}) {
+            sess->on_connect([self, sess, ssl_ctx = std::move(ssl_ctx)](
+                    boost::asio::ip::tcp::endpoint) mutable {
+                boost::asio::post(self->strand_, [self, sess = std::move(sess)]() mutable {
+                    if (self->state_ == ConnState::kShutdown ||
+                        self->connecting_session_ != sess) {
+                        return;
+                    }
+                    self->connecting_session_.reset();
+                    self->session_ = sess;
+                    self->OnConnected(sess, {});
+                });
+            });
+            sess->on_error([self, sess](const boost::system::error_code& ec) {
+                boost::asio::post(self->strand_, [self, sess, ec]() {
+                    if (self->state_ == ConnState::kShutdown) return;
+                    self->HandleSessionError(sess, ec);
+                });
+            });
+            sess->on_goaway([self, sess](std::uint32_t ec, std::int32_t last_stream_id) {
+                boost::asio::post(self->strand_, [self, sess, ec, last_stream_id]() {
+                    if (self->state_ == ConnState::kShutdown) return;
+                    self->OnGoaway(sess, ec, last_stream_id);
+                });
+            });
+        };
+
+    if (use_unix_socket_) {
+        if (opts_.use_tls && !opts_.use_h2c) {
+            Status status{StatusCode::INVALID_ARGUMENT,
+                          "TLS is not supported on Unix domain socket channels"};
+            state_ = ConnState::kShutdown;
+            terminal_status_ = status;
+            DrainWithStatus(std::move(status));
+            return;
+        }
+        if (unix_socket_path_.empty() ||
+            unix_socket_path_.size() >= sizeof(sockaddr_un{}.sun_path)) {
+            Status status{StatusCode::INVALID_ARGUMENT,
+                          "invalid Unix domain socket path"};
+            state_ = ConnState::kShutdown;
+            terminal_status_ = status;
+            DrainWithStatus(std::move(status));
+            return;
+        }
+
+        boost::asio::local::stream_protocol::endpoint endpoint(unix_socket_path_);
+        auto sess = std::make_shared<nghttp2::asio_http2::client::session>(
+            strand_, endpoint, opts_.connect_timeout);
+        connecting_session_ = sess;
+        attach_session_callbacks(sess);
+        return;
+    }
 
     if (opts_.use_tls && !opts_.use_h2c) {
         std::shared_ptr<boost::asio::ssl::context> ssl_ctx;
@@ -286,72 +352,15 @@ void ChannelImpl::DoConnect() {
 
         // Create session and store in connecting_session_ before callbacks.
         auto sess = std::make_shared<nghttp2::asio_http2::client::session>(
-            strand_, *ssl_ctx, host_, std::to_string(port_));
+            strand_, *ssl_ctx, host_, std::to_string(port_), opts_.connect_timeout);
         connecting_session_ = sess;
-
-        sess->on_connect([self, sess, ssl_ctx](
-                boost::asio::ip::tcp::endpoint) mutable {
-            boost::asio::post(self->strand_, [self, sess = std::move(sess)]() mutable {
-                if (self->state_ == ConnState::kShutdown) {
-                    self->connecting_session_.reset();
-                    return;
-                }
-                self->connecting_session_.reset();
-                self->session_ = std::move(sess);
-                self->OnConnected({});
-            });
-        });
-        sess->on_error([self](const boost::system::error_code& ec) {
-            boost::asio::post(self->strand_, [self, ec]() {
-                if (self->state_ == ConnState::kShutdown) return;
-                if (self->state_ != ConnState::kReady)
-                    self->OnConnected(ec);
-                else
-                    self->FailAll(Status{
-                        protocol::AsioErrorToStatusCode(ec.value(), true),
-                        "connection error: " + ec.message()});
-            });
-        });
-        sess->on_goaway([self](std::uint32_t ec, std::int32_t last_stream_id) {
-            boost::asio::post(self->strand_, [self, ec, last_stream_id]() {
-                if (self->state_ == ConnState::kShutdown) return;
-                self->OnGoaway(ec, last_stream_id);
-            });
-        });
+        attach_session_callbacks(sess, std::move(ssl_ctx));
     } else {
         // h2c prior-knowledge (plaintext)
         auto sess = std::make_shared<nghttp2::asio_http2::client::session>(
-            strand_, host_, std::to_string(port_));
+            strand_, host_, std::to_string(port_), opts_.connect_timeout);
         connecting_session_ = sess;
-
-        sess->on_connect([self, sess](boost::asio::ip::tcp::endpoint) mutable {
-            boost::asio::post(self->strand_, [self, sess = std::move(sess)]() mutable {
-                if (self->state_ == ConnState::kShutdown) {
-                    self->connecting_session_.reset();
-                    return;
-                }
-                self->connecting_session_.reset();
-                self->session_ = std::move(sess);
-                self->OnConnected({});
-            });
-        });
-        sess->on_error([self](const boost::system::error_code& ec) {
-            boost::asio::post(self->strand_, [self, ec]() {
-                if (self->state_ == ConnState::kShutdown) return;
-                if (self->state_ != ConnState::kReady)
-                    self->OnConnected(ec);
-                else
-                    self->FailAll(Status{
-                        protocol::AsioErrorToStatusCode(ec.value(), true),
-                        "connection error: " + ec.message()});
-            });
-        });
-        sess->on_goaway([self](std::uint32_t ec, std::int32_t last_stream_id) {
-            boost::asio::post(self->strand_, [self, ec, last_stream_id]() {
-                if (self->state_ == ConnState::kShutdown) return;
-                self->OnGoaway(ec, last_stream_id);
-            });
-        });
+        attach_session_callbacks(sess);
     }
 }
 
@@ -401,6 +410,9 @@ void ChannelImpl::DoShutdown() {
 }
 
 std::string ChannelImpl::RequestUri(std::string_view path) const {
+    if (use_unix_socket_) {
+        return std::string("http://localhost") + std::string(path);
+    }
     const bool tls = opts_.use_tls && !opts_.use_h2c;
     return std::string(tls ? "https://" : "http://") + host_ + ":" +
            std::to_string(port_) + std::string(path);
@@ -416,10 +428,17 @@ void ChannelImpl::Shutdown() {
     }
 }
 
-void ChannelImpl::OnGoaway(std::uint32_t /*error_code*/,
-                            std::int32_t  last_stream_id) {
-    // No new streams can be opened on this connection.
-    state_ = ConnState::kFailed;
+void ChannelImpl::OnGoaway(
+        const std::shared_ptr<nghttp2::asio_http2::client::session>& sess,
+        std::uint32_t /*error_code*/,
+        std::int32_t  last_stream_id) {
+    if (sess != session_) {
+        return;
+    }
+
+    // Retire this connection so subsequent calls reconnect cleanly.
+    session_.reset();
+    state_ = ConnState::kIdle;
 
     // Fail calls that the peer did not see (stream_id above last_stream_id).
     // Calls at or below last_stream_id were accepted and should complete via
@@ -456,9 +475,52 @@ void ChannelImpl::RemoveActiveCall(std::int32_t stream_id) {
     active_calls_.erase(stream_id);
 }
 
-void ChannelImpl::OnConnected(boost::system::error_code ec) {
-    connecting_session_.reset();  // always clear — no-op on success path (already cleared in on_connect)
-    state_ = ec ? ConnState::kFailed : ConnState::kReady;
+void ChannelImpl::FailActiveCalls(Status status) {
+    auto calls = std::move(active_calls_);
+    active_calls_.clear();
+    for (auto& [id, call] : calls) {
+        call->Fail(status);
+    }
+
+    auto streaming = std::move(active_streaming_calls_);
+    active_streaming_calls_.clear();
+    for (auto& [id, cb] : streaming) {
+        cb(status);
+    }
+}
+
+void ChannelImpl::HandleSessionError(
+        const std::shared_ptr<nghttp2::asio_http2::client::session>& sess,
+        boost::system::error_code ec) {
+    if (sess == connecting_session_) {
+        sess->on_connect({});
+        sess->on_error({});
+        sess->on_goaway({});
+        OnConnected(sess, ec);
+        return;
+    }
+    if (sess != session_) {
+        return;
+    }
+    sess->on_connect({});
+    sess->on_error({});
+    sess->on_goaway({});
+    session_.reset();
+    state_ = ConnState::kIdle;
+    Status status{
+        protocol::AsioErrorToStatusCode(ec.value(), true),
+        "connection error: " + ec.message()};
+    FailActiveCalls(status);
+    FailAll(std::move(status));
+}
+
+void ChannelImpl::OnConnected(
+        const std::shared_ptr<nghttp2::asio_http2::client::session>& sess,
+        boost::system::error_code ec) {
+    if (connecting_session_ == sess) {
+        connecting_session_.reset();
+    }
+    state_ = ec ? ConnState::kIdle : ConnState::kReady;
     DrainQueue(ec);
 }
 
@@ -1101,6 +1163,19 @@ Channel::Channel(boost::asio::any_io_executor executor,
                  ChannelOptions              opts)
     : impl_(std::make_shared<internal::ChannelImpl>(
           std::move(executor), std::move(host), port, std::move(opts)))
+{}
+
+Channel::Channel(boost::asio::io_context& ioc,
+                 UnixSocket               endpoint,
+                 ChannelOptions           opts)
+    : Channel(ioc.get_executor(), std::move(endpoint), std::move(opts))
+{}
+
+Channel::Channel(boost::asio::any_io_executor executor,
+                 UnixSocket                   endpoint,
+                 ChannelOptions               opts)
+    : impl_(std::make_shared<internal::ChannelImpl>(
+          std::move(executor), std::move(endpoint), std::move(opts)))
 {}
 
 // The session callbacks keep ChannelImpl alive, so without an explicit shutdown

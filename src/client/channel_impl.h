@@ -43,6 +43,9 @@ public:
                 std::string                 host,
                 std::uint16_t               port,
                 ChannelOptions              opts);
+    ChannelImpl(boost::asio::any_io_executor executor,
+                UnixSocket                  endpoint,
+                ChannelOptions              opts);
 
     ~ChannelImpl();
 
@@ -98,15 +101,20 @@ private:
     void DoShutdown();
     std::string RequestUri(std::string_view path) const;
     void DrainWithStatus(Status st);
-    void OnConnected(boost::system::error_code ec);
+    void OnConnected(const std::shared_ptr<nghttp2::asio_http2::client::session>& sess,
+                     boost::system::error_code ec);
+    void HandleSessionError(const std::shared_ptr<nghttp2::asio_http2::client::session>& sess,
+                            boost::system::error_code ec);
     void DrainQueue(boost::system::error_code ec);
     void FailAll(Status status);
+    void FailActiveCalls(Status status);
     Status ShutdownStatus() const;
 
     // Called when peer sends GOAWAY.  Fails unaccepted streams
     // (stream_id > last_stream_id) immediately; accepted streams are left to
     // complete normally or be closed by the subsequent connection error.
-    void OnGoaway(std::uint32_t error_code, std::int32_t last_stream_id);
+    void OnGoaway(const std::shared_ptr<nghttp2::asio_http2::client::session>& sess,
+                  std::uint32_t error_code, std::int32_t last_stream_id);
 
     // Remove a stream from the active-call index when it closes.
     void RemoveActiveCall(std::int32_t stream_id);
@@ -122,7 +130,9 @@ private:
     boost::asio::io_context&              ioc_;
     boost::asio::any_io_executor              strand_;
     std::string                           host_;
-    std::uint16_t                         port_;
+    std::uint16_t                         port_{0};
+    std::string                           unix_socket_path_;
+    bool                                  use_unix_socket_{false};
     ChannelOptions                        opts_;
 
     ConnState     state_{ConnState::kIdle};

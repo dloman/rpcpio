@@ -163,6 +163,10 @@ public:
     // TLS configuration errors; never throws. Pass port=0 for ephemeral.
     rpcpio::Status Start(std::string host, std::uint16_t port) noexcept;
 
+    // Bind and start accepting cleartext HTTP/2 connections on a Unix domain
+    // socket path. Returns non-OK on bind/config errors; never throws.
+    rpcpio::Status StartUnix(std::string unix_socket_path) noexcept;
+
     // Returns the port the server is actually listening on.
     // Valid only after a successful Start() call.
     std::uint16_t bound_port() const noexcept;

@@ -10,6 +10,11 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include <cerrno>
+#include <cstring>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <nghttp2/asio_http2_server.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -269,6 +274,102 @@ rpcpio::Status ServerImpl::StartImpl(
     return Status{};
 }
 
+rpcpio::Status ServerImpl::StartUnix(std::string unix_socket_path) noexcept {
+    if (started_.exchange(true)) {
+        return Status{
+            StatusCode::FAILED_PRECONDITION,
+            "Server::Start called more than once"};
+    }
+    try {
+        Status status = StartUnixImpl(std::move(unix_socket_path));
+        if (!status.ok()) {
+            CleanupFailedStart();
+        }
+        return status;
+    } catch (const boost::system::system_error& error) {
+        CleanupFailedStart();
+        return Status{
+            StatusCode::UNAVAILABLE,
+            "server startup failed: " + std::string(error.what())};
+    } catch (const std::system_error& error) {
+        CleanupFailedStart();
+        return Status{
+            StatusCode::UNAVAILABLE,
+            "server startup failed: " + std::string(error.what())};
+    } catch (const std::exception& error) {
+        CleanupFailedStart();
+        return Status{
+            StatusCode::INTERNAL,
+            "server startup failed: " + std::string(error.what())};
+    } catch (...) {
+        CleanupFailedStart();
+        return Status{
+            StatusCode::UNKNOWN,
+            "server startup failed with an unknown error"};
+    }
+}
+
+rpcpio::Status ServerImpl::StartUnixImpl(std::string unix_socket_path) {
+    if (!opts_.server_cert_file.empty() && !opts_.use_h2c) {
+        return Status{
+            StatusCode::INVALID_ARGUMENT,
+            "TLS is not supported on Unix domain socket servers"};
+    }
+    if (unix_socket_path.empty() ||
+        unix_socket_path.size() >= sizeof(sockaddr_un{}.sun_path)) {
+        return Status{
+            StatusCode::INVALID_ARGUMENT,
+            "invalid Unix domain socket path"};
+    }
+
+    struct stat st {};
+    if (lstat(unix_socket_path.c_str(), &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            return Status{
+                StatusCode::FAILED_PRECONDITION,
+                "refusing to unlink non-socket path: " + unix_socket_path};
+        }
+        if (unlink(unix_socket_path.c_str()) != 0) {
+            return Status{
+                StatusCode::UNAVAILABLE,
+                "failed to remove stale socket '" + unix_socket_path + "': " +
+                    std::strerror(errno)};
+        }
+    } else if (errno != ENOENT) {
+        return Status{
+            StatusCode::UNAVAILABLE,
+            "failed to inspect socket path '" + unix_socket_path + "': " +
+                std::strerror(errno)};
+    }
+
+    auto self = this;
+    http2_.handle("/", [self](
+            const nghttp2::asio_http2::server::request&  req,
+            const nghttp2::asio_http2::server::response& resp) {
+        self->HandleRequest(req, resp);
+    });
+
+    boost::system::error_code ec;
+    http2_.listen_and_serve_unix(ec, unix_socket_path, true);
+    if (ec) {
+        return Status{StatusCode::UNAVAILABLE,
+                      "server unix listen failed: " + ec.message()};
+    }
+    struct stat bound_st {};
+    if (lstat(unix_socket_path.c_str(), &bound_st) == 0) {
+        has_owned_unix_socket_id_ = true;
+        owned_unix_dev_ = bound_st.st_dev;
+        owned_unix_ino_ = bound_st.st_ino;
+    }
+    owned_unix_socket_path_ = std::move(unix_socket_path);
+    listening_ = true;
+
+    for (std::uint32_t i = 0; i < opts_.num_threads; ++i) {
+        threads_.emplace_back([this]() { ioc_.run(); });
+    }
+    return Status{};
+}
+
 void ServerImpl::Shutdown() {
     if (shutdown_.exchange(true)) return;
 
@@ -328,6 +429,17 @@ void ServerImpl::StopTransport() {
     shutdown_timer_.cancel();
     if (listening_.exchange(false)) {
         http2_.stop();
+    }
+    if (!owned_unix_socket_path_.empty()) {
+        struct stat st {};
+        if (!has_owned_unix_socket_id_ ||
+            (lstat(owned_unix_socket_path_.c_str(), &st) == 0 &&
+             st.st_dev == owned_unix_dev_ &&
+             st.st_ino == owned_unix_ino_)) {
+            unlink(owned_unix_socket_path_.c_str());
+        }
+        owned_unix_socket_path_.clear();
+        has_owned_unix_socket_id_ = false;
     }
     work_guard_.reset();
 }
@@ -522,6 +634,10 @@ void Server::RegisterBidiRaw(std::string_view path,
 rpcpio::Status Server::Start(
     std::string host, std::uint16_t port) noexcept {
     return impl_->Start(std::move(host), port);
+}
+
+rpcpio::Status Server::StartUnix(std::string unix_socket_path) noexcept {
+    return impl_->StartUnix(std::move(unix_socket_path));
 }
 
 std::uint16_t Server::bound_port() const noexcept {

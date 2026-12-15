@@ -26,6 +26,11 @@ namespace rpcpio {
 
 namespace internal { class ChannelImpl; }
 
+// Strong endpoint tag for Unix domain socket channels (cleartext h2c only).
+struct UnixSocket {
+    std::string path;
+};
+
 struct ChannelOptions {
     // TLS (default: verify peer certificate + hostname)
     bool        use_tls{true};
@@ -64,6 +69,12 @@ public:
             std::string                 host,
             std::uint16_t               port,
             ChannelOptions              opts = {});
+    Channel(boost::asio::io_context& ioc,
+            UnixSocket               endpoint,
+            ChannelOptions           opts = {});
+    Channel(boost::asio::any_io_executor executor,
+            UnixSocket                   endpoint,
+            ChannelOptions               opts = {});
     ~Channel();
 
     // Proactively establish the connection (optional; first UnaryCall connects

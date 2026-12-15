@@ -46,6 +46,7 @@ public:
     // Bind and start accepting connections. Returns non-OK on port conflict or
     // TLS configuration errors; never throws. Pass port=0 for ephemeral.
     rpcpio::Status Start(std::string host, std::uint16_t port) noexcept;
+    rpcpio::Status StartUnix(std::string unix_socket_path) noexcept;
 
     // Returns the port the server is actually listening on.
     // Valid only after a successful Start() call.
@@ -65,6 +66,7 @@ private:
     void StopTransport();
     void CleanupFailedStart() noexcept;
     rpcpio::Status StartImpl(std::string host, std::uint16_t port);
+    rpcpio::Status StartUnixImpl(std::string unix_socket_path);
 
     // Resolve an ephemeral port (port == 0) by briefly binding a TCP acceptor.
     rpcpio::Status ResolvePort(std::uint16_t port, std::uint16_t* resolved_port);
@@ -94,6 +96,10 @@ private:
     // nghttp2's server::stop() dereferences state that only listen_and_serve creates.
     std::atomic<bool>         listening_{false};
     std::uint16_t             bound_port_{0};
+    std::string               owned_unix_socket_path_;
+    bool                      has_owned_unix_socket_id_{false};
+    dev_t                     owned_unix_dev_{0};
+    ino_t                     owned_unix_ino_{0};
 };
 
 } // namespace rpcpio::internal
